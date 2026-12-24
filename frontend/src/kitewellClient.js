@@ -1,5 +1,9 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import {
+  getFeePerOperation,
+  resolveSorobanInclusionFee,
+} from "./feeSetting.js";
+import {
   CONTRACT_ERROR_TABLES,
   decodeSorobanFailure,
   prepareSorobanTransaction,
@@ -21,6 +25,8 @@ import { rememberSignedSubmission } from "./inflightStore";
  * parses `contracts/kitewell/src/lib.rs` and fails when a contract method that
  * this client declares (or the Lab needs) has moved, changed arity, or gone.
  */
+
+/** Public Stellar RPC endpoint for Soroban reads + invokes. */
 
 /** Read-only invokes need a funded-looking source; the zero address works. */
 export const ZERO_ADDRESS =
@@ -48,9 +54,6 @@ export const KITEWELL_CONTRACT_SPEC = Object.freeze({
     list_role_members: { args: ["Role", "u32", "u32"], result: "Vec<address>", read: true },
     register: { args: ["address", "string"], result: "Result<(), Error>", read: false },
     unregister: { args: ["address"], result: "Result<(), Error>", read: false },
-    rename: { args: ["address", "string"], result: "Result<(), Error>", read: false },
-    propose_admin: { args: ["address", "address"], result: "Result<(), Error>", read: false },
-    accept_admin: { args: ["address"], result: "Result<(), Error>", read: false },
     set_paused: { args: ["address", "bool"], result: "Result<(), Error>", read: false },
     grant_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
     revoke_role: { args: ["address", "address", "Role"], result: "Result<(), Error>", read: false },
@@ -145,17 +148,21 @@ function assertContractId(contractId) {
  *
  * @param {object} options
  * @param {string} options.contractId Deployed contract id (C…).
- * @param {string} options.networkPassphrase Passphrase used to build and
- *   submit invokes; required (from the captured network context).
- * @param {string} options.rpcUrl Soroban RPC URL; required (from the captured
- *   network context). No Testnet default is applied.
+ * @param {string} [options.networkPassphrase] Passphrase used to build and
+ *   submit invokes; defaults to Testnet.
+ * @param {string} [options.rpcUrl] Soroban RPC URL.
  * @param {object} [options.server] Injected Soroban RPC server (tests).
+ * @param {string|number|bigint} [options.feeOverride] Optional inclusion fee
+ *   override for contract calls (separate from the user's fee setting).
+ * @param {object} [options.feeControls] Override margin/ceiling controls.
  */
 export function createKitewellClient({
   contractId,
   networkPassphrase,
   rpcUrl,
   server,
+  feeOverride = null,
+  feeControls = {},
 } = {}) {
   assertContractId(contractId);
   if (!server && (typeof rpcUrl !== "string" || !rpcUrl.trim())) {
@@ -168,14 +175,21 @@ export function createKitewellClient({
   const contract = new StellarSdk.Contract(contractId);
   const rpc = server || new StellarSdk.rpc.Server(rpcUrl);
 
-  function buildTransaction(method, args, sourceAccount, timeout = 60) {
+  function inclusionFee() {
+    return resolveSorobanInclusionFee(
+      feeOverride ?? feeControls.contractFee ?? null,
+      getFeePerOperation() ?? StellarSdk.BASE_FEE
+    );
+  }
+
+  function buildTransaction(method, args, sourceAccount, timeout = 60, options = {}) {
     const spec = KITEWELL_CONTRACT_SPEC.methods[method];
     if (!spec) throw new Error(`Unknown Kitewell contract method: ${method}`);
 
     const scArgs = args.map((value, index) => toScVal(spec.args[index], value));
 
     return new StellarSdk.TransactionBuilder(sourceAccount, {
-      fee: StellarSdk.BASE_FEE,
+      fee: options.fee ?? (spec.read ? getFeePerOperation() ?? StellarSdk.BASE_FEE : inclusionFee()),
       networkPassphrase,
     })
       .addOperation(contract.call(method, ...scArgs))
@@ -316,12 +330,6 @@ export function createKitewellClient({
       invoke(publicKey, "register", [publicKey, name], signer),
     unregister: (publicKey, signer) =>
       invoke(publicKey, "unregister", [publicKey], signer),
-    rename: (publicKey, newName, signer) =>
-      invoke(publicKey, "rename", [publicKey, newName], signer),
-    proposeAdmin: (admin, newAdmin, signer) =>
-      invoke(admin, "propose_admin", [admin, newAdmin], signer),
-    acceptAdmin: (newAdmin, signer) =>
-      invoke(newAdmin, "accept_admin", [newAdmin], signer),
     setPaused: (admin, paused, signer) =>
       invoke(admin, "set_paused", [admin, paused], signer),
     grantRole: (admin, address, role, signer) =>
